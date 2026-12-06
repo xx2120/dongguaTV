@@ -32,6 +32,8 @@ try { require('../lib/hls-cut').registerStub(app); } catch (e) { console.warn('[
 // 🏷️ 资源站档案(徽章/选源偏好):与 server.js 共用 lib/site-profiles(静态 require,Vercel 才会把 profiles.json 打包)。
 //    加载失败/查询抛错只是不带徽章,绝不影响搜索与播放。
 let siteProfiles = null;
+let relevance = null;   // 🔎 搜索结果相关度(与 server.js 共用)
+try { relevance = require('../lib/search-relevance'); } catch (e) { console.warn('[Relevance] 模块加载失败,搜索结果不过滤:', e.message); }
 try { siteProfiles = require('../lib/site-profiles'); } catch (e) { console.warn('[SiteProfiles] 模块加载失败,线路徽章已禁用:', e.message); }
 const profOf = (site) => {
     if (!siteProfiles) return undefined;   // undefined → JSON 里没有 site_profile 字段,前端回退 /api/sites 的 profiles 表
@@ -672,6 +674,8 @@ function danmakuAirDated(title, ep, hints) {
     return !!danmakuAirDateTarget(ep, py);
 }
 const danmakuVetoed = () => Object.assign([], { _veto: true });
+// 这一次没取到是因为出错 / 超时(不是真没有):端点据此告诉前端"弹幕源没响应",而不是"本集暂无弹幕"
+const danmakuFailed = () => Object.assign([], { _fail: true });
 // 候选里这部剧的腾讯 cid:优先腾讯自己的候选(from tencent),否则取各候选腾讯地址里最常见的
 function danmakuPoolQqCid(pool) {
     const cnt = new Map();
@@ -1085,6 +1089,21 @@ function danmakuParseId(id) {
     const cacheKey = title + '|' + ep + (k ? '|k:' + k : '') + (hints.year ? '|y:' + hints.year : '') + qd;
     return { title, ep, hints, cacheKey };
 }
+// 🏷️ 这一集弹幕的平台来源(两后端共用,纯函数):前端只对芒果(imgo)做按集自动校正 —— 芒果弹幕的时间轴和多数线路过 Worker 后一致,腾讯等不一致
+//   (见 index.html <dg-dm-auto-core>)。集条目形如 { episodeTitle:'【imgo】 第1集', url:'https://www.mgtv.com/…' }。
+//   取弹幕用的是地址,所以先认地址、再认标签;两边说的不是一个平台(合并源之类)一律当不确定('')。标签要在集名最前面,片名里的 【】 不算。
+const DANMAKU_SRC_HOSTS = [[/(^|\.)mgtv\.com$/, 'imgo'], [/(^|\.)qq\.com$/, 'qq'], [/(^|\.)iqiyi\.com$/, 'qiyi'], [/(^|\.)youku\.com$/, 'youku'], [/(^|\.)(bilibili\.com|b23\.tv)$/, 'bilibili'], [/(^|\.)miguvideo\.com$/, 'migu'], [/(^|\.)sohu\.com$/, 'sohu'], [/(^|\.)le\.com$/, 'leshi'], [/(^|\.)ixigua\.com$/, 'xigua']];
+function danmakuSourceOf(episode) {
+    const e = episode || {};
+    const m = String(e.episodeTitle || '').match(/^\s*【([a-z0-9_]{1,16})】/i);
+    const tag = m ? m[1].toLowerCase() : '';
+    let host = '';
+    try { host = new URL(String(e.url || '')).hostname.toLowerCase(); } catch (err) { }
+    const hit = host ? DANMAKU_SRC_HOSTS.find(x => x[0].test(host)) : null;
+    const byHost = hit ? hit[1] : '';
+    if (byHost && tag && !tag.startsWith(byHost)) return '';
+    return byHost || tag;
+}
 // ⛔ 以下联网(非纯函数),scripts/danmaku-match-test.mjs 抽取的纯函数区到此为止
 // 腾讯选集接口一页。同一页全站共享:并发只打一次、固定 5s 超时(不随调用方剩余时间缩短,慢页照样落进缓存给后来的人用)。
 //   成功缓存 30 分钟;过期或要求更新(maxAge)时重拉,重拉失败继续用旧的(6 小时内;1 分钟内不再重试);没成功过的失败只记 30 秒。
@@ -1294,6 +1313,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
             if (!d.length) return danmakuVetoed();
             d._tier = Math.min(bestTier, 1);
             d._oracle = true;
+            d._src = danmakuSourceOf({ url });
             return d;
         } catch (e) {
             const st = e.response && e.response.status;
@@ -1305,7 +1325,14 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     // 前面的候选取弹幕【瞬时失败】(超时/限流/5xx)后由后面的候选顶上:多半是弹幕少得多的别的平台(实测腾讯 4 万条超时 → aiyifan 309 条),
     //   照常长缓存 7 天就一直是那几百条 → 这种结果降为低置信(只短缓存),过会儿重抓能拿到正主的
     let transient = false;
+    // ⏱️ 取弹幕的超时:优酷弹幕是 danmu_api 现抓的(一集分好几段翻页,它自己不缓存),实测《嫁金钗》一集 1.8 万条单抓 19~23 秒、
+    //    两个实例同时抓同一集 32~33 秒、同时抓几集 21~38 秒。旧的一律 12 秒 → 每次都超时拿到空,空的又不进缓存,这部剧哪一集都没弹幕(2026-11 用户反馈)。
+    //    VPS 一次最多等 55 秒,这个实例的几个候选合起来 60 秒封顶;前端不干等:端点到点先回"还在加载",抓完存进缓存,前端过两秒再要。
+    //    Vercel 函数 10 秒封顶,照旧 12 秒。
+    const cEnd = Date.now() + 60000;
+    const cWait = () => process.env.VERCEL ? 12000 : Math.min(55000, cEnd - Date.now());
     for (let tries = 0; tries < pool.length && tries < 3; tries++) {
+        if (cWait() < 5000) { transient = true; break; }
         const episode = pickDanmakuEpisode(pool[tries].episodes, ep, preferYear);
         if (!episode || (!episode.episodeId && !episode.url)) continue;
         const _c0 = Date.now();
@@ -1321,7 +1348,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         // "这个 danmu_api 不认 ?url="的时间见上面 urlUnsupported;1 小时后再试一次(站长升级了 danmu_api 不用重启本站)
         if (url && !urlUnsupported()) {
             try {
-                const cr = await axios.get(`${base}${prefix}/api/v2/comment`, { params: { url, chConvert: '0', format: 'json' }, timeout: 12000 });
+                const cr = await axios.get(`${base}${prefix}/api/v2/comment`, { params: { url, chConvert: '0', format: 'json' }, timeout: cWait() });
                 if (!cr.data || !Array.isArray(cr.data.comments)) throw new Error('bad body');
                 d = dandanToDplayer(cr.data.comments);
                 via = 'url';
@@ -1333,7 +1360,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
                 const body = e.response && e.response.data;
                 if (st === 404 || (st === 400 && /missing|commentid|url/i.test(JSON.stringify(body || '')))) danmakuUrlMode.set(base, Date.now());
                 if (st === 429) danmakuWarnRateLimited(base);
-                console.warn(`[弹幕诊断] comment?url 失败: ${e.code || ''} ${st ? 'HTTP' + st : e.message} (${Date.now() - _c0}ms)`);
+                console.warn(`[弹幕诊断] comment?url(${platOf(pool[tries].animeTitle) || '?'}) 失败: ${e.code || ''} ${st ? 'HTTP' + st : e.message} (${Date.now() - _c0}ms)`);
                 if (!urlUnsupported()) { transient = true; continue; }
             }
         }
@@ -1342,7 +1369,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         const idAllowed = urlUnsupported() || (!url && singleInstance);
         if (d === null && episode.episodeId && idAllowed) {
             try {
-                const cr = await axios.get(`${base}${prefix}/api/v2/comment/${episode.episodeId}`, { params: { withRelated: 'true', chConvert: '0' }, timeout: 12000 });
+                const cr = await axios.get(`${base}${prefix}/api/v2/comment/${episode.episodeId}`, { params: { withRelated: 'true', chConvert: '0' }, timeout: cWait() });
                 d = dandanToDplayer((cr.data && cr.data.comments) || []);
                 via = 'id';
             } catch (e) {
@@ -1354,9 +1381,10 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         if (d === null) continue;
         console.log(`[弹幕诊断] comment(${via}) ${via === 'url' ? url : episode.episodeId} (${platOf(pool[tries].animeTitle) || '?'}) 《${pool[tries].animeTitle}》 ${why} → ${d.length} 条 (${Date.now() - _c0}ms)`);
         // _tier 供端点分级缓存:包含档、以及按 id 取到的(可能串到别的剧)都不给长缓存、不进持久层
-        if (d.length) { d._tier = (via === 'url' && !transient) ? bestTier : Math.max(bestTier, 2); if (via === 'id') d._viaId = true; return d; }
+        // _src:实际取到这份弹幕的候选的平台(前面的候选失败、后面顶上时也跟着变);按 id 取的可能串到别的剧,不算数
+        if (d.length) { d._tier = (via === 'url' && !transient) ? bestTier : Math.max(bestTier, 2); if (via === 'id') d._viaId = true; else d._src = danmakuSourceOf(episode); return d; }
     }
-    return [];
+    return transient ? danmakuFailed() : [];
 }
 app.get('/api/danmaku/v3/', async (req, res) => {
     const empty = { code: 0, version: 3, data: [], msg: '' };
@@ -1374,8 +1402,9 @@ app.get('/api/danmaku/v3/', async (req, res) => {
 
     const cached = danmakuCache.get(cacheKey);
     // 低置信结果命中短缓存时也只给 10 分钟(旧版这里一律给 7 天,包含档的错弹幕会被 CDN/浏览器固化)
-    if (cached && cached.expiry > Date.now()) { if (cached.data.length && !cached.viaId) res.set('Cache-Control', cached.lowConf ? 'public, max-age=600, s-maxage=600' : LONG_CACHE); return res.json({ code: 0, version: 3, data: cached.data, msg: '' }); }
-    if (!danmakuBudgetOk()) return res.json(empty);
+    // 空结果带上原因(why),前端据此提示:fail = 弹幕源出错 / 超时,busy = 回源配额用完;没有 why = 真没有(与 server.js 同口径)
+    if (cached && cached.expiry > Date.now()) { if (cached.data.length && !cached.viaId) res.set('Cache-Control', cached.lowConf ? 'public, max-age=600, s-maxage=600' : LONG_CACHE); return res.json(Object.assign({ code: 0, version: 3, src: cached.src || '', data: cached.data, msg: '' }, cached.fail && !cached.data.length ? { why: 'fail' } : {})); }
+    if (!danmakuBudgetOk()) return res.json(Object.assign({}, empty, { why: 'busy' }));
 
     try {
         // 多源回退：DANMU_API_URL 逗号分隔多个实例(不同出口IP绕开限流)；DANMU_API_TOKEN 逗号分隔配对或单 token 共用
@@ -1387,11 +1416,12 @@ app.get('/api/danmaku/v3/', async (req, res) => {
         const dated = danmakuAirDated(title, ep, hints);
         const raceInstances = () => new Promise(resolve => {
             if (!instances.length) return resolve([]);
-            let pending = instances.length, held = null, timer = null, done = false, veto = false;
+            let pending = instances.length, held = null, timer = null, done = false, veto = false, fail = false;
             const finish = v => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(v); };
             for (const inst of instances) {
                 fetchDanmakuFromInstance(inst.base, inst.token, title, ep, hints)
                     .then(d => {
+                        if (d && d._fail) fail = true;
                         const v = danmakuRaceVerdict(d, dated);
                         if (v === 'veto') veto = true;
                         else if (v === 'finish') finish(d);
@@ -1402,25 +1432,30 @@ app.get('/api/danmaku/v3/', async (req, res) => {
                         }
                         else if (v === 'hold' && !held) { held = d; timer = setTimeout(() => finish(held), 1500); }
                     })
-                    .catch(() => { })
-                    .finally(() => { if (--pending === 0) finish(veto ? danmakuVetoed() : (held || [])); });
+                    .catch(() => { fail = true; })
+                    .finally(() => { if (--pending === 0) finish(veto ? danmakuVetoed() : (held || (fail ? danmakuFailed() : []))); });
             }
         });
+        const t0 = Date.now();
         let data = await raceInstances();
         // 全部实例空 → 多为上游限流瞬时空：等 3s 再赛一轮(Vercel 有 10s 函数上限，谨慎;搜索级空快照已不缓存,重试是真重试)
-        if (!data.length && !data._veto && instances.length) {
+        //   只在第一轮【很快】就空了时重试:超时 / 慢平台没抓完的,马上再抓一样慢(与 server.js 同)
+        if (!data.length && !data._veto && instances.length && Date.now() - t0 < 15000) {
             await new Promise(r => setTimeout(r, 3000));
             data = await raceInstances();
         }
+        const fail = !data.length && !!data._fail;
         // 包含档(杂牌名字沾边)结果置信低:只缓存 10 分钟,不给 7 天长缓存(错了也只错一阵)
         const lowConf = !!(data && data.length && (data._tier ?? 9) >= 2);
         const viaId = !!(data && data._viaId);   // 按 id 取的(多实例上可能是别的剧):no-store、只在内存放 90 秒
+        // 🏷️ 平台来源:要在下面采样(换数组)之前读;低置信 / 按 id 的可能根本不是这部剧,来源不作数
+        const src = (data && data.length && !lowConf && !viaId) ? String(data._src || '') : '';
         data.sort((a, b) => a[0] - b[0]); // 先按时间升序，保证下面按索引均匀采样=按时间均匀采样(后半段不丢)
         if (data.length > DANMAKU_MAX) { const step = data.length / DANMAKU_MAX, s = []; for (let i = 0; i < DANMAKU_MAX; i++) s.push(data[Math.floor(i * step)]); data = s; }
         if (danmakuCache.size >= DANMAKU_CACHE_MAX) { const k = danmakuCache.keys().next().value; if (k !== undefined) danmakuCache.delete(k); }
-        danmakuCache.set(cacheKey, { data, lowConf, viaId, expiry: Date.now() + (data.length && !viaId ? (lowConf ? 10 * 60 * 1000 : DANMAKU_CACHE_TTL) : DANMAKU_MISS_TTL) });
+        danmakuCache.set(cacheKey, { data, lowConf, viaId, src, fail, expiry: Date.now() + (data.length && !viaId ? (lowConf ? 10 * 60 * 1000 : DANMAKU_CACHE_TTL) : DANMAKU_MISS_TTL) });
         if (data.length && !viaId) res.set('Cache-Control', lowConf ? 'public, max-age=600, s-maxage=600' : LONG_CACHE);
-        return res.json({ code: 0, version: 3, data, msg: '' });
+        return res.json(Object.assign({ code: 0, version: 3, src, data, msg: '' }, fail ? { why: 'fail' } : {}));
     } catch (e) {
         console.error('[弹幕] 获取失败:', e.message);
         return res.json(empty);
@@ -1438,6 +1473,12 @@ app.get('/api/favorites', (req, res) => res.set('Cache-Control', 'no-store').jso
 app.post('/api/favorites/status', (req, res) => res.set('Cache-Control', 'no-store').json({ enabled: false, status: {} }));
 app.post(['/api/favorites/add', '/api/favorites/remove', '/api/favorites/seen'], (req, res) => res.set('Cache-Control', 'no-store').json({ ok: false, enabled: false }));
 app.get('/api/popular', (req, res) => res.set('Cache-Control', 'no-store').json({ window: '7d', items: [] }));
+// 💬 评论 / 用户弹幕(见 lib/comments)要 SQLite → 无状态后端关闭:/api/config 报 comments_enabled:false 前端不显示评论区;
+//    播放器的 danmaku.addition 只在开启时才挂,万一来了(旧缓存页面)回空列表 / 发不出去
+app.get('/api/udanmaku/v3/', (req, res) => res.set('Cache-Control', 'no-store').json({ code: 0, version: 3, data: [], msg: '' }));
+app.post('/api/udanmaku/v3/', (req, res) => res.set('Cache-Control', 'no-store').json({ code: 1, error: 'disabled', msg: '本站没开弹幕发送' }));
+app.get(['/api/comments', '/api/comments/replies', '/api/comments/danmaku'], (req, res) => res.set('Cache-Control', 'no-store').json({ enabled: false, items: [], total: 0, page: 1, pages: 1 }));
+app.post(['/api/comments', '/api/comments/like', '/api/comments/report', '/api/comments/delete'], (req, res) => res.set('Cache-Control', 'no-store').json({ ok: false, error: 'disabled', msg: '本站没开评论' }));
 
 // ========== API: /api/config ==========
 app.get('/api/config', (req, res) => {
@@ -1457,7 +1498,8 @@ app.get('/api/config', (req, res) => {
         hls_cut: false,  // ✂️ 无状态后端托管不了剪后的清单(见 lib/hls-cut)
         watch_stats: false,  // 📊 观看/分享统计要 SQLite(见 lib/user-stats)→ 前端不计时、分享链不带 s=
         push_enabled: false,       // 🔔 推送订阅要 SQLite(见 lib/webpush)
-        favorites_enabled: false   // ❤️ 服务器收藏/更新检查要 SQLite + 常驻进程(见 lib/favorites)→ 前端只用本机收藏
+        favorites_enabled: false,  // ❤️ 服务器收藏/更新检查要 SQLite + 常驻进程(见 lib/favorites)→ 前端只用本机收藏
+        comments_enabled: false    // 💬 评论 / 用户弹幕要 SQLite(见 lib/comments)
     });
 });
 
@@ -1565,7 +1607,7 @@ app.get('/api/tmdb-proxy', async (req, res) => {
 // ========== API: /api/tmdb-image (图片代理 - 仅流式转发) ==========
 app.get('/api/tmdb-image/:size/:filename', async (req, res) => {
     const { size, filename } = req.params;
-    const allowSizes = ['w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
+    const allowSizes = ['w185', 'w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
 
     // 安全检查：size 走白名单；filename 只允许 TMDB 实际格式 <字母数字>.<jpg/png/webp>，杜绝 '..' 路径穿越
     if (!allowSizes.includes(size) || !/^[A-Za-z0-9]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
@@ -1632,6 +1674,10 @@ app.get('/api/search', async (req, res) => {
     }
     sites = withKzSites(sites);   // 🎌 内置规则站
     const originalTitle = req.query.original || '';
+    const relK = relevance ? relevance.keywords(keyword, originalTitle) : [];
+    let scoresLib = null;   // 资源站自带的豆瓣分(与 server.js 同,见 lib/scores)
+    if (!/^(1|true|yes|on)$/i.test(String(process.env.SCORES_DISABLE || ''))) { try { scoresLib = require('../lib/scores'); } catch (e) { /* 没有评分 */ } }
+    const relX = (item) => { const x = relevance ? relevance.extra(item) : {}; return Object.keys(x).length ? { _x: x } : {}; };
 
     if (sites.length === 0) {
         // 即使没有站点也要返回 SSE 格式，否则 EventSource 会报错
@@ -1667,8 +1713,10 @@ app.get('/api/search', async (req, res) => {
                 });
                 const data = response.data;
                 if (data.list) {
-                    data.list.forEach(item => {
+                    const sc = scoresLib ? scoresLib.itemScores(data.list, site.api) : null;
+                    data.list.forEach((item, i) => {
                         allResults.push({
+                            ...(sc ? sc[i] : null),
                             vod_id: item.vod_id,
                             vod_name: item.vod_name,
                             vod_pic: item.vod_pic,
@@ -1677,7 +1725,8 @@ app.get('/api/search', async (req, res) => {
                             vod_play_url: item.vod_play_url,
                             site_key: site.key,
                             site_name: site.name,
-                            site_profile
+                            site_profile,
+                            ...relX(item)
                         });
                     });
                 }
@@ -1686,7 +1735,8 @@ app.get('/api/search', async (req, res) => {
             }
         });
         await Promise.all(searchPromises);
-        return res.json({ list: allResults });
+        if (!relevance) return res.json({ list: allResults });
+        return res.json({ list: siteKey ? allResults.map(relevance.strip) : relevance.filter(allResults, relK) });   // 与 server.js 同
     }
 
     // SSE 流式响应
@@ -1694,6 +1744,8 @@ app.get('/api/search', async (req, res) => {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    const sseSend = (items) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(items)}\n\n`); };
+    const gate = relevance ? relevance.createGate({ K: relK, send: sseSend }) : { push: (k, items) => sseSend(items), end() { } };
 
     const searchPromises = sites.map(async (site) => {
         const site_profile = profOf(site);   // 🏷️ 发出时附加(与 server.js 同)
@@ -1701,7 +1753,7 @@ app.get('/api/search', async (req, res) => {
             try {
                 const r = await kazumi.search(site.key, keyword, originalTitle);
                 const list = ((r && r.list) || []).map(item => ({ ...item, site_key: site.key, site_name: site.name, site_profile }));
-                if (list.length > 0) res.write(`data: ${JSON.stringify(list)}\n\n`);
+                if (list.length > 0) gate.push(site.key, list);
                 return list;
             } catch (err) { console.error(`[Search Error] ${site.name}:`, err.message); return []; }
         }
@@ -1712,7 +1764,9 @@ app.get('/api/search', async (req, res) => {
             });
 
             const data = response.data;
-            const list = data.list ? data.list.map(item => ({
+            const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;
+            const list = data.list ? data.list.map((item, i) => ({
+                ...(sc ? sc[i] : null),
                 vod_id: item.vod_id,
                 vod_name: item.vod_name,
                 vod_pic: item.vod_pic,
@@ -1724,12 +1778,11 @@ app.get('/api/search', async (req, res) => {
                 vod_play_url: item.vod_play_url,
                 site_key: site.key,
                 site_name: site.name,
-                site_profile
+                site_profile,
+                ...relX(item)
             })) : [];
 
-            if (list.length > 0) {
-                res.write(`data: ${JSON.stringify(list)}\n\n`);
-            }
+            if (list.length > 0) gate.push(site.key, list);
             return list;
         } catch (err) {
             console.error(`[Search Error] ${site.name}:`, err.message);
@@ -1738,6 +1791,7 @@ app.get('/api/search', async (req, res) => {
     });
 
     await Promise.all(searchPromises);
+    gate.end();
     res.write('event: done\ndata: {}\n\n');
     res.end();
 });
